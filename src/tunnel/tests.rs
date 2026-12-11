@@ -251,9 +251,16 @@ async fn a_refused_token_stops_and_a_closed_server_is_retried() {
         let tunnel = Arc::clone(&tunnel);
         async move { tunnel.run().await }
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Windows takes about two seconds to refuse a connection.
+    let retried = async {
+        while logged.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), retried)
+        .await
+        .unwrap();
     running.abort();
-    assert!(logged.lock().unwrap().len() >= 2);
 
     let (tunnel, _) = tunnel_of("ftp://nowhere", &Config::default(), Config::default());
     assert!(matches!(tunnel.run().await, Stopped::Protocol(_)));
