@@ -155,6 +155,7 @@ the backoff over.
 | 4003 | protocol version not supported | stops, exit code 5; update mesher-tunnel |
 | 4004 | a frame was not valid | reconnects |
 | 1001 | the server is going away | reconnects |
+| 1013 | the server could not read or write the machine just now (try again later) | reconnects |
 
 ## 3. What the server may ask
 
