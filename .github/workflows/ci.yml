@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  # The installers run as `curl ... | sh` and `irm ... | iex`: a syntax error
+  # ships straight to the person installing.
+  installers:
+    name: Installers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # dash, because piped into `sh` that is what most Linux systems run.
+      - name: POSIX sh syntax
+        run: dash -n install.sh
+      # macOS bash 3.2 under `set -u` dies on a UTF-8 byte after a variable
+      # name, and Windows PowerShell 5.1 misreads a BOM-less UTF-8 script.
+      - name: ASCII only
+        run: |
+          if LC_ALL=C grep -nP '[^\x00-\x7F]' install.sh install.ps1; then exit 1; fi
+      - name: PowerShell syntax
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors; exit 1 }

@@ -1,0 +1,12 @@
+{
+  "type": "result",
+  "id": "c1",
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "hello"
+      }
+    ]
+  }
+}

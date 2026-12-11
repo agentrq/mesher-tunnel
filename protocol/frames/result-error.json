@@ -1,0 +1,7 @@
+{
+  "type": "result",
+  "id": "c3",
+  "error": {
+    "message": "no connector called \"git\" on this machine"
+  }
+}

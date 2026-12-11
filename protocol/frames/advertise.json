@@ -1,0 +1,32 @@
+{
+  "type": "advertise",
+  "connectors": [
+    {
+      "name": "files",
+      "kind": "mcp",
+      "title": "Files",
+      "description": "Local folders, read only.",
+      "tools": [
+        {
+          "name": "read_file",
+          "title": "Read a file",
+          "description": "Reads a text file under the allowed folders.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": true
+          }
+        }
+      ]
+    }
+  ]
+}

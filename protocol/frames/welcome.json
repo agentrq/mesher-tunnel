@@ -1,0 +1,12 @@
+{
+  "type": "welcome",
+  "protocol": 1,
+  "machine": {
+    "id": "0nS1kq3Fz9a",
+    "name": "laptop"
+  },
+  "profiles": [
+    "default",
+    "work"
+  ]
+}

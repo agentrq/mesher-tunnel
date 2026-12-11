@@ -1,0 +1,85 @@
+{
+  "type": "hello",
+  "protocol": 1,
+  "version": "0.1.0",
+  "machine": {
+    "hostname": "laptop.local",
+    "os": "linux",
+    "arch": "aarch64"
+  },
+  "connectors": [
+    {
+      "name": "files",
+      "kind": "mcp",
+      "title": "Files",
+      "description": "Local folders, read only.",
+      "tools": [
+        {
+          "name": "read_file",
+          "title": "Read a file",
+          "description": "Reads a text file under the allowed folders.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "ffmpeg",
+      "kind": "cli",
+      "title": "ffmpeg",
+      "tools": [
+        {
+          "name": "run",
+          "title": "Run ffmpeg",
+          "description": "Runs ffmpeg with the given arguments, without a shell.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "stdin": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "exitCode": {
+                "type": "integer"
+              },
+              "stdout": {
+                "type": "string"
+              },
+              "stderr": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "exitCode",
+              "stdout",
+              "stderr"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
