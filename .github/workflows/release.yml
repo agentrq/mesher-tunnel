@@ -1,0 +1,94 @@
+name: Release
+
+# Push a tag v<version> matching Cargo.toml's version to build every target,
+# package it as install.sh and install.ps1 expect, and publish the release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, asset: linux-x86_64, cross: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, asset: linux-aarch64, cross: true }
+          - { target: x86_64-apple-darwin, os: macos-latest, asset: macos-x86_64 }
+          - { target: aarch64-apple-darwin, os: macos-latest, asset: macos-aarch64 }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, asset: windows-x86_64 }
+          # ring builds for this one with the runner's clang.
+          - { target: aarch64-pc-windows-msvc, os: windows-latest, asset: windows-aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: The tag matches the crate's version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+      - name: Install cross
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: Build (cross)
+        if: matrix.cross
+        run: cross build --release --locked --target ${{ matrix.target }}
+      - name: Build
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package (tar.gz)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/${{ matrix.target }}/release/mesher-tunnel LICENSE README.md PROTOCOL.md dist/
+          tar -C dist -czf mesher-tunnel-${{ matrix.asset }}.tar.gz mesher-tunnel LICENSE README.md PROTOCOL.md
+      - name: Package (zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/mesher-tunnel.exe, LICENSE, README.md, PROTOCOL.md dist/
+          Compress-Archive -Path dist/* -DestinationPath mesher-tunnel-${{ matrix.asset }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesher-tunnel-${{ matrix.asset }}
+          path: mesher-tunnel-${{ matrix.asset }}.*
+          if-no-files-found: error
+
+  release:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum mesher-tunnel-* > checksums.txt
+          cat checksums.txt
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "mesher-tunnel $GITHUB_REF_NAME" \
+            --generate-notes

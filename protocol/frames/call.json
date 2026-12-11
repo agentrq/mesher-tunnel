@@ -1,0 +1,10 @@
+{
+  "type": "call",
+  "id": "c1",
+  "connector": "files",
+  "tool": "read_file",
+  "arguments": {
+    "path": "/home/me/notes.txt"
+  },
+  "timeoutMs": 600000
+}

@@ -1,0 +1,17 @@
+{
+  "type": "result",
+  "id": "c2",
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"exitCode\":0,\"stdout\":\"ffmpeg version 7.1\\n\",\"stderr\":\"\"}"
+      }
+    ],
+    "structuredContent": {
+      "exitCode": 0,
+      "stdout": "ffmpeg version 7.1\n",
+      "stderr": ""
+    }
+  }
+}
