@@ -448,7 +448,10 @@ async fn the_handshake_tries_again_until_welcome() {
     let logged = logged.lock().unwrap();
     let said = |what: &str| logged.iter().any(|line| line.contains(what));
     assert!(said("(the server closed the connection)"), "{logged:?}");
-    assert!(said("the server closed the connection (1013)"), "{logged:?}");
+    assert!(
+        said("the server closed the connection (1013)"),
+        "{logged:?}"
+    );
     assert!(said("did not answer hello"), "{logged:?}");
     assert!(said("connected to"), "{logged:?}");
 }
