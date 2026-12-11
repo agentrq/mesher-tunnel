@@ -17,6 +17,9 @@ use crate::mcp::{McpProcess, START_TIMEOUT};
 use crate::wire::{LocalConnector, LocalKind};
 
 /// One connector.
+/// Why tools were not listed: the server took too long.
+const LIST_LATE: &str = "the MCP server did not list its tools in time";
+
 #[derive(Debug)]
 struct Local {
     config: ConnectorConfig,
@@ -29,6 +32,8 @@ struct Local {
 impl Local {
     /// The running server, started (again) if need be.
     async fn process(&self) -> Result<Arc<McpProcess>, String> {
+        // An async lock, held while the server starts: calls meanwhile wait
+        // for that one start rather than start their own.
         let mut process = self.process.lock().await;
         if let Some(running) = process.as_ref().filter(|p| !p.client.is_closed()) {
             return Ok(Arc::clone(running));
@@ -44,9 +49,8 @@ impl Local {
             LocalKind::Cli => Ok(vec![cli_tool::tool(&self.config)]),
             LocalKind::Mcp => {
                 let process = self.process().await?;
-                tokio::time::timeout(START_TIMEOUT, process.client.list_tools())
-                    .await
-                    .map_err(|_| "the MCP server did not list its tools in time".to_owned())?
+                let listing = tokio::time::timeout(START_TIMEOUT, process.client.list_tools());
+                listing.await.or(Err(LIST_LATE))?
             }
         }
     }
@@ -161,9 +165,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::tests::connector;
 
-    /// A tiny MCP server in Python, when the machine has Python 3: it lists
-    /// `echo` and answers it, and exits on `quit`.
-    pub(crate) const PY_SERVER: &str = r#"
+    /// A tiny MCP server in Python: it lists `echo` and answers it, and
+    /// exits on `quit`.
+    #[cfg(unix)]
+    const PY_SERVER: &str = r#"
 import json, sys
 for line in sys.stdin:
     m = json.loads(line)
@@ -180,16 +185,9 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
 "#;
 
-    /// Whether `python3` runs here.
-    pub(crate) fn has_python() -> bool {
-        std::process::Command::new("python3")
-            .arg("-c")
-            .arg("")
-            .status()
-            .is_ok_and(|status| status.success())
-    }
-
-    pub(crate) fn python(name: &str) -> ConnectorConfig {
+    /// A local MCP server named `name`, in python3.
+    #[cfg(unix)]
+    fn python(name: &str) -> ConnectorConfig {
         let mut config = connector(name, LocalKind::Mcp, "python3");
         config.args = vec!["-c".into(), PY_SERVER.into()];
         config
@@ -220,13 +218,14 @@ for line in sys.stdin:
         assert!(failed.contains("can't start"));
     }
 
+    // Unix machines, CI's among them, have python3.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_local_mcp_server_starts_once_and_again_after_it_exits() {
-        if !cfg!(unix) || !has_python() {
-            return;
-        }
         let mut config = Config::default();
-        config.add(python("py")).unwrap();
+        let mut py = python("py");
+        py.cwd = Some(std::env::temp_dir());
+        config.add(py).unwrap();
         let connectors = Connectors::new(&config);
         let advertised = connectors.advertise().await;
         assert_eq!(advertised[0].tools.len(), 2);

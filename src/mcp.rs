@@ -53,15 +53,15 @@ impl std::fmt::Debug for McpClient {
 async fn send(writer: &Writer, message: &Value) -> Result<(), String> {
     let mut line = message.to_string().into_bytes();
     line.push(b'\n');
+    // An async lock, held while writing: one message at a time.
     let mut writer = writer.lock().await;
-    writer
-        .write_all(&line)
-        .await
-        .map_err(|error| format!("the MCP server can't be written to: {error}"))?;
-    writer
-        .flush()
-        .await
-        .map_err(|error| format!("the MCP server can't be written to: {error}"))
+    writer.write_all(&line).await.map_err(unwritable)?;
+    writer.flush().await.map_err(unwritable)
+}
+
+/// Why a message was not written.
+fn unwritable(error: impl std::fmt::Display) -> String {
+    format!("the MCP server can't be written to: {error}")
 }
 
 /// What a JSON-RPC error says.
@@ -97,7 +97,7 @@ async fn read_loop(
             Ok(n) if n > MAX_LINE => break,
             Ok(_) => {}
         }
-        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(mut message) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         let id = message.get("id").cloned();
@@ -111,6 +111,7 @@ async fn read_loop(
                         json!({"code": -32601, "message": "not supported by mesher-tunnel"});
                     json!({"jsonrpc": "2.0", "id": id, "error": error})
                 };
+                // A server gone meanwhile ends this loop at the next read.
                 let _ = send(&writer, &answer).await;
             }
             continue;
@@ -118,9 +119,11 @@ async fn read_loop(
         let Some(id) = id.as_ref().and_then(Value::as_u64) else {
             continue;
         };
-        let answer = match (message.get("result"), message.get("error")) {
-            (_, Some(error)) => Err(rpc_error(error)),
-            (Some(result), None) => Ok(result.clone()),
+        // Taken, not cloned: a result may be large.
+        let error = message.get("error").map(rpc_error);
+        let answer = match (message.get_mut("result").map(Value::take), error) {
+            (_, Some(error)) => Err(error),
+            (Some(result), None) => Ok(result),
             (None, None) => Err("the MCP server answered nothing".into()),
         };
         let sender = waiting
@@ -128,6 +131,7 @@ async fn read_loop(
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
         if let Some(sender) = sender {
+            // A caller that gave up meanwhile drops its answer.
             let _ = sender.send(answer);
         }
     }
@@ -162,11 +166,13 @@ impl Drop for Pending {
                 "method": "notifications/cancelled",
                 "params": {"requestId": self.id, "reason": "the caller gave up"},
             });
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // Without a runtime the process is ending: nobody is told.
+            let _ = tokio::runtime::Handle::try_current().map(|runtime| {
                 runtime.spawn(async move {
+                    // A server gone meanwhile has nothing to cancel.
                     let _ = send(&writer, &cancelled).await;
-                });
-            }
+                })
+            });
         }
     }
 }
@@ -332,13 +338,14 @@ impl McpProcess {
         let mut child = command
             .spawn()
             .map_err(|error| format!("{} can't start: {error}", config.command))?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(format!("{} has no stdio", config.command));
-        };
+        // Both are piped, so both are there.
+        let (stdin, stdout) = (child.stdin.take())
+            .zip(child.stdout.take())
+            .ok_or("no stdio")?;
         let client = McpClient::new(stdout, stdin);
-        tokio::time::timeout(START_TIMEOUT, client.initialize())
-            .await
-            .map_err(|_| format!("{} did not answer initialize in time", config.command))??;
+        let late = format!("{} did not answer initialize in time", config.command);
+        let started = tokio::time::timeout(START_TIMEOUT, client.initialize()).await;
+        started.or(Err(late))??;
         Ok(Self {
             client,
             _child: child,
@@ -422,6 +429,18 @@ mod tests {
         assert_eq!(second["params"], json!({"cursor": "2"}));
         let tools = list.await.unwrap().unwrap();
         assert_eq!(tools, [json!({"name": "a"}), json!({"name": "b"})]);
+
+        // A server that pages forever is read MAX_PAGES pages deep.
+        let list = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.list_tools().await }
+        });
+        for page in 0..MAX_PAGES {
+            server
+                .answer(json!({"tools": [{"name": format!("t{page}")}], "nextCursor": "more"}))
+                .await;
+        }
+        assert_eq!(list.await.unwrap().unwrap().len(), MAX_PAGES);
 
         let call = tokio::spawn({
             let client = Arc::clone(&client);

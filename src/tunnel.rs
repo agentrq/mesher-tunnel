@@ -14,7 +14,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::{Notify, RwLock, mpsc};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use url::Url;
@@ -24,14 +24,22 @@ use crate::connectors::Connectors;
 use crate::enroll::server_url;
 use crate::wire::{
     CLOSE_PROTOCOL, CLOSE_REPLACED, CLOSE_UNAUTHORIZED, LocalConnector, MAX_FRAME, MachineInfo,
-    PROTOCOL, ServerFrame, TunnelFrame,
+    PROTOCOL, ServerFrame, TunnelFrame, WelcomeMachine,
 };
 
 /// The tunnel's path on the server.
 pub const TUNNEL_PATH: &str = "/api/v1/tunnel";
 
 /// How long the server may take to answer `hello`.
-const WELCOME_TIMEOUT: Duration = Duration::from_secs(30);
+pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many results may wait to be sent: a call that finds the queue full
+/// waits for room.
+const QUEUE: usize = 64;
+
+/// The tunnel's side of the connection.
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// How long the tunnel waits between connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,8 +126,9 @@ pub fn tunnel_url(server: &str) -> Result<Url, String> {
     let base = server_url(server)?;
     let scheme = if base.scheme() == "http" { "ws" } else { "wss" };
     let mut url = base.clone();
-    url.set_scheme(scheme)
-        .map_err(|()| format!("{server} has no WebSocket URL"))?;
+    // From http(s) to ws(s), special schemes both: always allowed.
+    let switched = url.set_scheme(scheme);
+    debug_assert!(switched.is_ok(), "{server} has no WebSocket URL");
     let path = format!("{}{TUNNEL_PATH}", base.path().trim_end_matches('/'));
     url.set_path(&path);
     Ok(url)
@@ -139,6 +148,8 @@ pub struct Tunnel {
     pub reloads: Arc<Notify>,
     /// Waits between connections.
     pub backoff: Backoff,
+    /// How long the server may take to answer `hello`: [`WELCOME_TIMEOUT`].
+    pub welcome_timeout: Duration,
     /// Where it says what happens.
     pub log: Box<dyn Fn(&str) + Send + Sync>,
 }
@@ -188,25 +199,29 @@ impl Tunnel {
 
     /// One connection, from the handshake until it ends.
     async fn connection(&self, url: &Url) -> Ended {
-        let again = |why: String| Ended::Again {
-            welcomed: false,
-            why,
+        let mut socket = match self.handshake(url).await {
+            Ok(socket) => socket,
+            Err(ended) => return ended,
         };
-        let mut request = match url.as_str().into_client_request() {
-            Ok(request) => request,
-            Err(error) => return Ended::Stop(Stopped::Protocol(error.to_string())),
-        };
-        let headers = request.headers_mut();
-        let bearer = format!("Bearer {}", self.credentials.token);
-        let agent = format!("mesher-tunnel/{}", crate::VERSION);
-        for (name, value) in [("authorization", bearer), ("user-agent", agent)] {
-            match value.parse() {
-                Ok(value) => {
-                    headers.insert(name, value);
-                }
-                Err(_) => return Ended::Stop(Stopped::Revoked),
-            }
+        match self.serve(&mut socket).await {
+            Ended::Again { why, .. } => Ended::Again {
+                welcomed: true,
+                why,
+            },
+            stop @ Ended::Stop(_) => stop,
         }
+    }
+
+    /// Connects, says `hello` and waits for `welcome`.
+    async fn handshake(&self, url: &Url) -> Result<Socket, Ended> {
+        let mut request = url.as_str().into_client_request().map_err(mismatch)?;
+        // A token that can't be a header is not one mesher issued.
+        let bearer = format!("Bearer {}", self.credentials.token);
+        let bearer = bearer.parse().map_err(|_| Ended::Stop(Stopped::Revoked))?;
+        let headers = request.headers_mut();
+        headers.insert("authorization", bearer);
+        let agent = concat!("mesher-tunnel/", env!("CARGO_PKG_VERSION"));
+        headers.insert("user-agent", HeaderValue::from_static(agent));
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME))
             .max_frame_size(Some(MAX_FRAME));
@@ -215,9 +230,9 @@ impl Tunnel {
         let mut socket = match connected {
             Ok((socket, _)) => socket,
             Err(WsError::Http(response)) if response.status() == StatusCode::UNAUTHORIZED => {
-                return Ended::Stop(Stopped::Revoked);
+                return Err(Ended::Stop(Stopped::Revoked));
             }
-            Err(error) => return again(error.to_string()),
+            Err(error) => return Err(again(error)),
         };
         let hello = TunnelFrame::Hello {
             protocol: PROTOCOL,
@@ -225,52 +240,19 @@ impl Tunnel {
             machine: self.info.clone(),
             connectors: self.advertised().await,
         };
-        if let Err(error) = socket.send(text(&hello)).await {
-            return again(error.to_string());
-        }
-        let welcome = tokio::time::timeout(WELCOME_TIMEOUT, async {
-            loop {
-                match socket.next().await {
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(frame @ ServerFrame::Welcome { .. }) = serde_json::from_str(&text)
-                        {
-                            return Ok(frame);
-                        }
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        return Err(closed(frame.map(|f| u16::from(f.code))));
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => return Err(again(error.to_string())),
-                    None => return Err(again("the server closed the connection".into())),
-                }
-            }
-        })
-        .await;
-        let welcome = match welcome {
-            Ok(Ok(welcome)) => welcome,
-            Ok(Err(ended)) => return ended,
-            Err(_) => return again("the server did not answer hello".into()),
+        send(&mut socket, &hello).await?;
+        let waited = tokio::time::timeout(self.welcome_timeout, welcome(&mut socket)).await;
+        let Ok(welcomed) = waited else {
+            return Err(again("the server did not answer hello"));
         };
-        if let ServerFrame::Welcome {
-            machine, profiles, ..
-        } = &welcome
-        {
-            (self.log)(&format!(
-                "connected to {} as {} (profiles: {})",
-                self.credentials.server,
-                machine.name,
-                profiles.join(", ")
-            ));
-        }
-        let ended = self.serve(&mut socket).await;
-        match ended {
-            Ended::Again { why, .. } => Ended::Again {
-                welcomed: true,
-                why,
-            },
-            stop @ Ended::Stop(_) => stop,
-        }
+        let (machine, profiles) = welcomed?;
+        (self.log)(&format!(
+            "connected to {} as {} (profiles: {})",
+            self.credentials.server,
+            machine.name,
+            profiles.join(", ")
+        ));
+        Ok(socket)
     }
 
     /// Carries frames both ways until the connection ends.
@@ -280,48 +262,11 @@ impl Tunnel {
             + futures_util::Sink<Message, Error = WsError>
             + Unpin,
     {
-        let (results, mut outgoing) = mpsc::unbounded_channel::<TunnelFrame>();
+        let (results, mut outgoing) = mpsc::channel::<TunnelFrame>(QUEUE);
         let running = Running::default();
-        let again = |why: String| Ended::Again {
-            welcomed: true,
-            why,
-        };
         let ended = loop {
-            tokio::select! {
-                message = socket.next() => match message {
-                    Some(Ok(Message::Text(text))) => {
-                        let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else {
-                            // A frame of a newer server: ignored.
-                            continue;
-                        };
-                        self.take(frame, &results, &running).await;
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        break closed(frame.map(|f| u16::from(f.code)));
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => break again(error.to_string()),
-                    None => break again("the server closed the connection".into()),
-                },
-                Some(frame) = outgoing.recv() => {
-                    if let Err(error) = socket.send(text(&frame)).await {
-                        break again(error.to_string());
-                    }
-                }
-                () = self.reloads.notified() => {
-                    match (self.reload)() {
-                        Ok(connectors) => {
-                            *self.connectors.write().await = Arc::new(connectors);
-                            let connectors = self.advertised().await;
-                            (self.log)(&format!("advertising {} connectors", connectors.len()));
-                            let advertise = TunnelFrame::Advertise { connectors };
-                            if let Err(error) = socket.send(text(&advertise)).await {
-                                break again(error.to_string());
-                            }
-                        }
-                        Err(error) => (self.log)(&format!("not reloaded: {error}")),
-                    }
-                }
+            if let Err(ended) = self.step(socket, &mut outgoing, &results, &running).await {
+                break ended;
             }
         };
         // The calls still running end with the connection.
@@ -335,13 +280,72 @@ impl Tunnel {
         ended
     }
 
-    /// Acts on a frame from the server.
-    async fn take(
+    /// Takes the next frame from the server, sends the next result, or
+    /// reloads, whichever comes first.
+    ///
+    /// Every branch is cancel-safe, as `select!` drops the ones that lose:
+    /// a stream's `next` and a channel's `recv` lose nothing, and a
+    /// `Notified` dropped after its notification passes it on.
+    async fn step<S>(
+        &self,
+        socket: &mut S,
+        outgoing: &mut mpsc::Receiver<TunnelFrame>,
+        results: &mpsc::Sender<TunnelFrame>,
+        running: &Running,
+    ) -> Result<(), Ended>
+    where
+        S: futures_util::Stream<Item = Result<Message, WsError>>
+            + futures_util::Sink<Message, Error = WsError>
+            + Unpin,
+    {
+        tokio::select! {
+            message = next(socket) => match message.map_err(again)? {
+                // A frame of a newer server is ignored.
+                Message::Text(text) => match serde_json::from_str::<ServerFrame>(&text) {
+                    Ok(frame) => self.take(frame, results, running, socket).await,
+                    Err(_) => Ok(()),
+                },
+                Message::Close(frame) => Err(closed(frame.map(|f| u16::from(f.code)))),
+                _ => Ok(()),
+            },
+            // The tunnel holds a sender, so this always yields a frame.
+            Some(frame) = outgoing.recv() => send(socket, &frame).await,
+            () = self.reloads.notified() => self.reload(socket).await,
+        }
+    }
+
+    /// Builds the connectors anew and advertises them; a configuration
+    /// that does not load keeps the old ones.
+    async fn reload<S>(&self, socket: &mut S) -> Result<(), Ended>
+    where
+        S: futures_util::Sink<Message, Error = WsError> + Unpin,
+    {
+        match (self.reload)() {
+            Ok(connectors) => {
+                *self.connectors.write().await = Arc::new(connectors);
+                let connectors = self.advertised().await;
+                (self.log)(&format!("advertising {} connectors", connectors.len()));
+                send(socket, &TunnelFrame::Advertise { connectors }).await
+            }
+            Err(error) => {
+                (self.log)(&format!("not reloaded: {error}"));
+                Ok(())
+            }
+        }
+    }
+
+    /// Acts on a frame from the server: starts a call, whose result is
+    /// queued on `results`, or cancels one, answering on `socket` at once.
+    async fn take<S>(
         &self,
         frame: ServerFrame,
-        results: &mpsc::UnboundedSender<TunnelFrame>,
+        results: &mpsc::Sender<TunnelFrame>,
         running: &Running,
-    ) {
+        socket: &mut S,
+    ) -> Result<(), Ended>
+    where
+        S: futures_util::Sink<Message, Error = WsError> + Unpin,
+    {
         match frame {
             ServerFrame::Call {
                 id,
@@ -353,6 +357,8 @@ impl Tunnel {
                 let connectors = Arc::clone(&*self.connectors.read().await);
                 let (results, done) = (results.clone(), Arc::clone(running));
                 let call_id = id.clone();
+                // A std lock, held across no await: the task is only
+                // spawned under it, so it can't finish before it is listed.
                 let mut calls = running.lock().unwrap_or_else(PoisonError::into_inner);
                 let task = tokio::spawn(async move {
                     let call = connectors.call(&connector, &tool, arguments);
@@ -363,24 +369,85 @@ impl Tunnel {
                     done.lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .remove(&call_id);
-                    let _ = results.send(sized(TunnelFrame::result(call_id, outcome)));
+                    // The connection is gone, and the server learnt the call
+                    // failed when it went.
+                    let _ = results
+                        .send(sized(TunnelFrame::result(call_id, outcome)))
+                        .await;
                 });
                 calls.insert(id, task.abort_handle());
+                Ok(())
             }
             ServerFrame::Cancel { id } => {
                 let call = running
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&id);
-                if let Some(call) = call {
-                    call.abort();
-                    let cancelled = TunnelFrame::result(id, Err("cancelled".into()));
-                    let _ = results.send(cancelled);
+                match call {
+                    Some(call) => {
+                        call.abort();
+                        send(socket, &TunnelFrame::result(id, Err("cancelled".into()))).await
+                    }
+                    None => Ok(()),
                 }
             }
-            ServerFrame::Welcome { .. } => {}
+            ServerFrame::Welcome { .. } => Ok(()),
         }
     }
+}
+
+/// Reads until `welcome`: the machine as the server knows it, and its
+/// profiles.
+async fn welcome<S>(socket: &mut S) -> Result<(WelcomeMachine, Vec<String>), Ended>
+where
+    S: futures_util::Stream<Item = Result<Message, WsError>> + Unpin,
+{
+    loop {
+        match next(socket).await.map_err(again)? {
+            Message::Text(text) => {
+                if let Ok(ServerFrame::Welcome {
+                    machine, profiles, ..
+                }) = serde_json::from_str(&text)
+                {
+                    return Ok((machine, profiles));
+                }
+            }
+            Message::Close(frame) => return Err(closed(frame.map(|f| u16::from(f.code)))),
+            _ => {}
+        }
+    }
+}
+
+/// The next message: the stream's end is a closed connection.
+async fn next<S>(socket: &mut S) -> Result<Message, WsError>
+where
+    S: futures_util::Stream<Item = Result<Message, WsError>> + Unpin,
+{
+    socket
+        .next()
+        .await
+        .unwrap_or(Err(WsError::ConnectionClosed))
+}
+
+/// Sends `frame` as a text message.
+async fn send<S>(socket: &mut S, frame: &TunnelFrame) -> Result<(), Ended>
+where
+    S: futures_util::Sink<Message, Error = WsError> + Unpin,
+{
+    socket.send(text(frame)).await.map_err(again)
+}
+
+/// A connection that ended in a way the next one may not.
+fn again(why: impl std::fmt::Display) -> Ended {
+    Ended::Again {
+        welcomed: false,
+        why: why.to_string(),
+    }
+}
+
+/// A server that speaks another protocol: no connection will do.
+fn mismatch(why: impl std::fmt::Display) -> Ended {
+    Ended::Stop(Stopped::Protocol(why.to_string()))
 }
 
 /// How a close with `code` ends the tunnel.
@@ -388,15 +455,9 @@ fn closed(code: Option<u16>) -> Ended {
     match code {
         Some(CLOSE_UNAUTHORIZED) => Ended::Stop(Stopped::Revoked),
         Some(CLOSE_REPLACED) => Ended::Stop(Stopped::Replaced),
-        Some(CLOSE_PROTOCOL) => Ended::Stop(Stopped::Protocol(format!("close {CLOSE_PROTOCOL}"))),
-        Some(code) => Ended::Again {
-            welcomed: false,
-            why: format!("the server closed the connection ({code})"),
-        },
-        None => Ended::Again {
-            welcomed: false,
-            why: "the server closed the connection".into(),
-        },
+        Some(CLOSE_PROTOCOL) => mismatch(format_args!("close {CLOSE_PROTOCOL}")),
+        Some(code) => again(format_args!("the server closed the connection ({code})")),
+        None => again("the server closed the connection"),
     }
 }
 

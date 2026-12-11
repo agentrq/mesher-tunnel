@@ -204,18 +204,33 @@ mod tests {
 
     use super::*;
 
+    /// The example frames of `protocol/frames`, by name.
+    const FRAMES: [(&str, &str); 8] = [
+        ("hello", include_str!("../protocol/frames/hello.json")),
+        (
+            "advertise",
+            include_str!("../protocol/frames/advertise.json"),
+        ),
+        (
+            "result-ok",
+            include_str!("../protocol/frames/result-ok.json"),
+        ),
+        (
+            "result-cli",
+            include_str!("../protocol/frames/result-cli.json"),
+        ),
+        (
+            "result-error",
+            include_str!("../protocol/frames/result-error.json"),
+        ),
+        ("welcome", include_str!("../protocol/frames/welcome.json")),
+        ("call", include_str!("../protocol/frames/call.json")),
+        ("cancel", include_str!("../protocol/frames/cancel.json")),
+    ];
+
     fn frame(name: &str) -> &'static str {
-        match name {
-            "hello" => include_str!("../protocol/frames/hello.json"),
-            "advertise" => include_str!("../protocol/frames/advertise.json"),
-            "result-ok" => include_str!("../protocol/frames/result-ok.json"),
-            "result-cli" => include_str!("../protocol/frames/result-cli.json"),
-            "result-error" => include_str!("../protocol/frames/result-error.json"),
-            "welcome" => include_str!("../protocol/frames/welcome.json"),
-            "call" => include_str!("../protocol/frames/call.json"),
-            "cancel" => include_str!("../protocol/frames/cancel.json"),
-            _ => unreachable!("no frame {name}"),
-        }
+        let found = FRAMES.iter().find(|(frame, _)| *frame == name);
+        found.map(|(_, text)| *text).expect("an example frame")
     }
 
     /// Parses an example frame and checks it prints back the same.
@@ -230,19 +245,14 @@ mod tests {
 
     #[test]
     fn the_tunnels_frames_parse_and_print_back() {
-        let TunnelFrame::Hello {
-            protocol,
-            machine,
-            connectors,
-            ..
-        } = round_trip::<TunnelFrame>("hello")
-        else {
-            panic!("not a hello");
-        };
-        assert_eq!(protocol, PROTOCOL);
-        assert_eq!(machine.os, "linux");
-        assert_eq!(connectors[1].kind, LocalKind::Cli);
-        assert_eq!(connectors[1].tools[0]["name"], "run");
+        assert!(matches!(
+            round_trip::<TunnelFrame>("hello"),
+            TunnelFrame::Hello { protocol, machine, connectors, .. }
+                if protocol == PROTOCOL
+                    && machine.os == "linux"
+                    && connectors[1].kind == LocalKind::Cli
+                    && connectors[1].tools[0]["name"] == "run"
+        ));
         assert!(matches!(
             round_trip::<TunnelFrame>("advertise"),
             TunnelFrame::Advertise { connectors } if connectors.len() == 1
@@ -257,35 +267,25 @@ mod tests {
                 }
             ));
         }
-        let TunnelFrame::Result { id, error, .. } = round_trip::<TunnelFrame>("result-error")
-        else {
-            panic!("not a result");
-        };
-        assert_eq!(id, "c3");
-        assert!(error.unwrap().message.contains("git"));
+        assert!(matches!(
+            round_trip::<TunnelFrame>("result-error"),
+            TunnelFrame::Result { id, error: Some(error), .. }
+                if id == "c3" && error.message.contains("git")
+        ));
     }
 
     #[test]
     fn the_servers_frames_parse_and_print_back() {
-        let ServerFrame::Welcome {
-            machine, profiles, ..
-        } = round_trip::<ServerFrame>("welcome")
-        else {
-            panic!("not a welcome");
-        };
-        assert_eq!(machine.name, "laptop");
-        assert_eq!(profiles, ["default", "work"]);
-        let ServerFrame::Call {
-            connector,
-            tool,
-            timeout_ms,
-            ..
-        } = round_trip::<ServerFrame>("call")
-        else {
-            panic!("not a call");
-        };
-        assert_eq!((connector.as_str(), tool.as_str()), ("files", "read_file"));
-        assert_eq!(timeout_ms, 600_000);
+        assert!(matches!(
+            round_trip::<ServerFrame>("welcome"),
+            ServerFrame::Welcome { machine, profiles, .. }
+                if machine.name == "laptop" && profiles == ["default", "work"]
+        ));
+        assert!(matches!(
+            round_trip::<ServerFrame>("call"),
+            ServerFrame::Call { connector, tool, timeout_ms, .. }
+                if connector == "files" && tool == "read_file" && timeout_ms == 600_000
+        ));
         assert!(
             matches!(round_trip::<ServerFrame>("cancel"), ServerFrame::Cancel { id } if id == "c1")
         );

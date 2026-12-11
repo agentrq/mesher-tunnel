@@ -126,6 +126,7 @@ fn tunnel_of(
             first: Duration::from_millis(5),
             most: Duration::from_millis(20),
         },
+        welcome_timeout: Duration::from_millis(500),
         log: Box::new(move |line| log.lock().unwrap().push(line.to_owned())),
     };
     (Arc::new(tunnel), logged)
@@ -134,7 +135,7 @@ fn tunnel_of(
 fn cli(name: &str, program: &str, args: &[&str]) -> Config {
     let mut config = Config::default();
     let mut local = connector(name, LocalKind::Cli, program);
-    local.args = args.iter().map(|&arg| arg.to_owned()).collect();
+    local.args = args.iter().map(ToString::to_string).collect();
     config.add(local).unwrap();
     config
 }
@@ -403,4 +404,46 @@ fn every_stop_says_what_to_do() {
             .to_string()
             .contains("update mesher-tunnel")
     );
+}
+
+#[tokio::test]
+async fn the_handshake_tries_again_until_welcome() {
+    let mut mock = mock().await;
+    let (tunnel, logged) = tunnel_of(&mock.url, &Config::default(), Config::default());
+    let running = tokio::spawn({
+        let tunnel = Arc::clone(&tunnel);
+        async move { tunnel.run().await }
+    });
+    // A ping, then a close with no code, before welcome.
+    let mut server = mock.accepted.recv().await.unwrap();
+    hear(&mut server).await;
+    server.send(Message::Ping(vec![1].into())).await.unwrap();
+    server.send(Message::Close(None)).await.unwrap();
+    drop(server);
+    // Gone without a close.
+    let mut server = mock.accepted.recv().await.unwrap();
+    hear(&mut server).await;
+    drop(server);
+    // Silent until the tunnel gives up waiting.
+    let mut silent = mock.accepted.recv().await.unwrap();
+    hear(&mut silent).await;
+    // Welcomed at last; a frame of a newer server is ignored.
+    let (mut server, _) = welcome(&mut mock).await;
+    say(&mut server, json!({"type": "later"})).await;
+    close(&mut server, CLOSE_UNAUTHORIZED).await;
+    assert_eq!(running.await.unwrap(), Stopped::Revoked);
+    drop(silent);
+    let logged = logged.lock().unwrap();
+    let said = |what: &str| logged.iter().any(|line| line.contains(what));
+    assert!(said("(the server closed the connection)"), "{logged:?}");
+    assert!(said("did not answer hello"), "{logged:?}");
+    assert!(said("connected to"), "{logged:?}");
+}
+
+#[tokio::test]
+async fn a_token_that_is_no_header_was_revoked() {
+    let (tunnel, _) = tunnel_of("http://127.0.0.1:1", &Config::default(), Config::default());
+    let mut tunnel = Arc::try_unwrap(tunnel).ok().unwrap();
+    tunnel.credentials.token = "mt_\n".into();
+    assert_eq!(tunnel.run().await, Stopped::Revoked);
 }

@@ -5,6 +5,7 @@
 
 use std::process::Stdio;
 
+use futures_util::future::OptionFuture;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
@@ -132,25 +133,14 @@ pub async fn run(config: &ConnectorConfig, arguments: &Value) -> Result<Value, S
             let _ = pipe.write_all(text.as_bytes()).await;
         });
     }
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    // Both are piped, so both are there.
     let (stdout, stderr) = tokio::join!(
-        async move {
-            match stdout {
-                Some(stdout) => capped(stdout).await,
-                None => String::new(),
-            }
-        },
-        async move {
-            match stderr {
-                Some(stderr) => capped(stderr).await,
-                None => String::new(),
-            }
-        },
+        OptionFuture::from(child.stdout.take().map(capped)),
+        OptionFuture::from(child.stderr.take().map(capped)),
     );
-    let status = child
-        .wait()
-        .await
-        .map_err(|error| format!("{} did not finish: {error}", config.command))?;
+    let (stdout, stderr) = (stdout.unwrap_or_default(), stderr.unwrap_or_default());
+    // Waiting fails only for a child already waited for, which this is not.
+    let status = child.wait().await.map_err(crate::message)?;
     // A program killed by a signal has no exit code.
     let exit_code = status.code().unwrap_or(-1);
     let structured = json!({"exitCode": exit_code, "stdout": stdout, "stderr": stderr});

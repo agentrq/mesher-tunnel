@@ -39,12 +39,15 @@ impl Paths {
     ///
     /// Neither is known.
     pub fn from_env() -> Result<Self, String> {
-        if let Some(home) = std::env::var_os(HOME_ENV).filter(|home| !home.is_empty()) {
-            return Ok(Self::new(home));
-        }
-        dirs::config_dir()
-            .map(|dir| Self::new(dir.join("mesher-tunnel")))
-            .ok_or_else(|| format!("no configuration directory is known: set {HOME_ENV}"))
+        Self::found(std::env::var_os(HOME_ENV), dirs::config_dir())
+    }
+
+    /// The directory `home` names, else `mesher-tunnel` in `config`.
+    fn found(home: Option<std::ffi::OsString>, config: Option<PathBuf>) -> Result<Self, String> {
+        let dir = home.filter(|home| !home.is_empty()).map(PathBuf::from);
+        let dir = dir.or_else(|| Some(config?.join("mesher-tunnel")));
+        let unknown = || format!("no configuration directory is known: set {HOME_ENV}");
+        dir.map(Self::new).ok_or_else(unknown)
     }
 
     /// `config.toml`.
@@ -152,7 +155,7 @@ impl Config {
     ///
     /// The file can't be written.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text = toml::to_string_pretty(self).map_err(|error| error.to_string())?;
+        let text = toml::to_string_pretty(self).map_err(crate::message)?;
         write_file(path, text.as_bytes(), false)
     }
 
@@ -231,7 +234,7 @@ impl Credentials {
     ///
     /// The file can't be written.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let mut text = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
+        let mut text = serde_json::to_vec_pretty(self).map_err(crate::message)?;
         text.push(b'\n');
         write_file(path, &text, true)
     }
@@ -254,9 +257,8 @@ impl Credentials {
 /// sees half of it; `private` makes it readable by this user only.
 fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
     let failed = |error: io::Error| format!("{}: {error}", path.display());
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(failed)?;
-    }
+    // A bare file name's directory is "", which is there already.
+    fs::create_dir_all(path.parent().unwrap_or(Path::new(""))).map_err(failed)?;
     let partial = path.with_extension("partial");
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -265,6 +267,7 @@ fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
+    // Elsewhere the user's own directory keeps it private.
     #[cfg(not(unix))]
     let _ = private;
     let mut file = options.open(&partial).map_err(failed)?;
@@ -297,12 +300,18 @@ pub(crate) mod tests {
         assert_eq!(paths.config(), Path::new("/x/config.toml"));
         assert_eq!(paths.credentials(), Path::new("/x/credentials.json"));
         assert_eq!(paths.reload_stamp(), Path::new("/x/reload"));
-        // The variable wins over the platform's directory.
-        let found = Paths::from_env().unwrap();
-        match std::env::var_os(HOME_ENV) {
-            Some(home) => assert_eq!(found.dir, PathBuf::from(home)),
-            None => assert!(found.dir.ends_with("mesher-tunnel")),
-        }
+        // The variable wins over the platform's directory; an empty one
+        // counts as unset.
+        let found = |home: Option<&str>, config: Option<&str>| {
+            Paths::found(home.map(Into::into), config.map(Into::into)).map(|paths| paths.dir)
+        };
+        assert_eq!(found(Some("/h"), Some("/c")), Ok(PathBuf::from("/h")));
+        assert_eq!(
+            found(Some(""), Some("/c")),
+            Ok(PathBuf::from("/c/mesher-tunnel"))
+        );
+        assert!(found(None, None).unwrap_err().contains(HOME_ENV));
+        assert!(Paths::from_env().is_ok());
     }
 
     #[test]
@@ -335,6 +344,11 @@ pub(crate) mod tests {
         let mut loaded = loaded;
         assert_eq!(loaded.remove("files").unwrap().name, "files");
         assert!(loaded.remove("files").unwrap_err().contains("no connector"));
+        // A file where its directory should be stops the save.
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, "").unwrap();
+        let saved = loaded.save(&blocked.join("config.toml"));
+        assert!(saved.unwrap_err().contains("blocked"));
     }
 
     #[test]

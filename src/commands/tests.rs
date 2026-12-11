@@ -214,11 +214,13 @@ async fn serve_stops_when_the_server_refuses_the_machine() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buffer = [0; 4096];
-        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await;
-        let refused = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n";
-        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, refused).await;
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await;
+            let refused = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, refused).await;
+        }
     });
     Credentials {
         server: format!("http://{address}"),
@@ -243,6 +245,16 @@ async fn serve_stops_when_the_server_refuses_the_machine() {
         err.contains("mesher-tunnel: the server no longer knows"),
         "{err}"
     );
+    // With a connector there is nothing to warn about.
+    ok(&paths, &["connectors", "add", "git", "--cli", "--", "git"]).await;
+    let mut err = Vec::new();
+    let stopped = run(cli(&["serve"]), &paths, &mut err).await.unwrap();
+    assert_eq!(stopped.code, 3);
+    assert!(
+        !String::from_utf8(err)
+            .unwrap()
+            .contains("no connectors yet")
+    );
 }
 
 #[tokio::test]
@@ -250,7 +262,8 @@ async fn a_changed_config_or_stamp_asks_for_a_reload() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path());
     let reloads = Arc::new(Notify::new());
-    watch(
+    // Files only: a SIGHUP another test sends must not count here.
+    watch_files(
         paths.clone(),
         Arc::clone(&reloads),
         Duration::from_millis(10),
@@ -262,6 +275,91 @@ async fn a_changed_config_or_stamp_asks_for_a_reload() {
         .unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hangup_asks_for_a_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let reloads = Arc::new(Notify::new());
+    // Listening, the process outlives the signal.
+    let hour = Duration::from_secs(3600);
+    watch(Paths::new(dir.path()), Arc::clone(&reloads), hour).unwrap();
+    let me = std::process::id().to_string();
+    let sent = std::process::Command::new("kill")
+        .args(["-HUP", &me])
+        .status();
+    assert!(sent.unwrap().success());
+    tokio::time::timeout(Duration::from_secs(5), reloads.notified())
+        .await
+        .unwrap();
+}
+
+/// Runs [`main`] as `root` or not, with its files in `paths`: its exit
+/// code, stdout and stderr.
+async fn main_of(args: &[&str], root: bool, paths: Result<Paths, String>) -> (u8, String, String) {
+    let mut all = vec![OsString::from("mesher-tunnel")];
+    all.extend(args.iter().map(OsString::from));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = main(all, (root, None), paths, &mut out, &mut err).await;
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (code, text(out), text(err))
+}
+
+#[tokio::test]
+async fn main_says_what_happened_and_exits_with_its_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = || Ok(Paths::new(dir.path()));
+    let (code, out, _) = main_of(&["--help"], false, paths()).await;
+    assert_eq!((code, out.contains("enroll")), (0, true));
+    let (code, _, err) = main_of(&["connectors", "add", "git"], false, paths()).await;
+    assert_eq!((code, err.contains("--cli")), (2, true), "{err}");
+    let (code, _, err) = main_of(&["status"], true, paths()).await;
+    assert_eq!((code, err.contains(ALLOW_ROOT_ENV)), (1, true), "{err}");
+    let (code, out, _) = main_of(&["version"], true, paths()).await;
+    assert_eq!((code, out.starts_with("mesher-tunnel ")), (0, true));
+    let nowhere = Err("no configuration directory".to_owned());
+    let (code, _, err) = main_of(&["status"], false, nowhere).await;
+    assert_eq!(err, "mesher-tunnel: no configuration directory\n");
+    assert_eq!(code, 1);
+}
+
+#[tokio::test]
+async fn an_approved_enrolment_is_kept() {
+    use axum::routing::post;
+    let approved = serde_json::json!({
+        "access_token": "mt_x", "token_type": "Bearer", "machine_id": "m1", "machine_name": "laptop",
+    });
+    let device = serde_json::json!({
+        "device_code": "d", "user_code": "BBBB-CCCC", "verification_uri": "http://x/device",
+        "expires_in": 600, "interval": 1,
+    });
+    let router = axum::Router::new()
+        .route(
+            "/oauth2/device_authorization",
+            post(|| async move { axum::Json(device) }),
+        )
+        .route(
+            "/oauth2/token",
+            post(|| async move { axum::Json(approved) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path());
+    let fast = Pace {
+        second: Duration::from_millis(1),
+    };
+    let enrolled = enroll_command(&paths, &server, None, &mut Vec::new(), fast).await;
+    assert!(
+        enrolled
+            .unwrap()
+            .stdout
+            .starts_with("Enrolled as laptop with http://127.0.0.1:")
+    );
+    let kept = Credentials::load(&paths.credentials()).unwrap().unwrap();
+    assert_eq!(kept.token, "mt_x");
+}
+
 #[test]
 fn root_is_refused_unless_allowed() {
     assert!(check_user(true, None).unwrap_err().contains(ALLOW_ROOT_ENV));
@@ -270,4 +368,37 @@ fn root_is_refused_unless_allowed() {
     assert_eq!(check_user(false, None), Ok(()));
     // The tests do not run as root.
     let _ = is_root();
+}
+
+#[tokio::test]
+async fn the_served_tunnel_reloads_from_the_files_and_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path());
+    let credentials = Credentials {
+        server: "https://app.mesher.sh".into(),
+        token: "mt_x".into(),
+        machine_id: "m1".into(),
+        machine_name: "laptop".into(),
+    };
+    let served = tunnel(
+        &paths,
+        credentials,
+        &Config::default(),
+        Arc::new(Notify::new()),
+    );
+    assert_eq!(served.welcome_timeout, WELCOME_TIMEOUT);
+    ok(&paths, &["connectors", "add", "git", "--cli", "--", "git"]).await;
+    assert_eq!((served.reload)().unwrap().len(), 1);
+    (served.log)("logged to stderr");
+}
+
+#[tokio::test]
+async fn a_reload_that_can_not_be_asked_for_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    assert_ne!(fails(&Paths::new(&file), &["reload"]).await, "");
+    let blocked = Paths::new(dir.path());
+    std::fs::create_dir(blocked.reload_stamp()).unwrap();
+    assert_ne!(fails(&blocked, &["reload"]).await, "");
 }

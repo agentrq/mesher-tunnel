@@ -136,11 +136,11 @@ pub async fn enroll(
     }
     let base = server_url(server)?;
     crate::install_tls();
-    let http = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
-        .user_agent(format!("mesher-tunnel/{}", crate::VERSION))
-        .build()
-        .map_err(|error| error.to_string())?;
+        .user_agent(format!("mesher-tunnel/{}", crate::VERSION));
+    // Building fails only without a TLS provider, installed just above.
+    let http = builder.build().map_err(crate::message)?;
     let mut form = vec![
         ("client_id", CLIENT_ID),
         ("scope", SCOPE),
@@ -175,12 +175,14 @@ pub async fn enroll(
         .verification_uri_complete
         .as_deref()
         .unwrap_or(&device.verification_uri);
+    // The prompt is best effort: the approval does not depend on it.
     let _ = writeln!(
         out,
         "To enrol this machine, open this page in a browser signed in to mesher:\n\n    {open}\n\n\
          check that it shows the code {} and approve it.\nWaiting for approval...",
         device.user_code
     );
+    // Best effort too.
     let _ = out.flush();
 
     let started = Instant::now();
@@ -199,9 +201,7 @@ pub async fn enroll(
         ];
         let response = http.post(&token_url).form(&form).send().await;
         // A network blip: try again at the next poll.
-        let Ok(response) = response else {
-            continue;
-        };
+        let Ok(response) = response else { continue };
         let status = response.status();
         let body = response.bytes().await.unwrap_or_default();
         if status.is_success() {
@@ -278,14 +278,9 @@ mod tests {
     ) -> Response {
         mock.seen.lock().unwrap().push(form);
         let mut polls = mock.polls.lock().unwrap();
-        let (status, body) = if polls.is_empty() {
-            (
-                StatusCode::BAD_REQUEST,
-                json!({"error": "authorization_pending"}),
-            )
-        } else {
-            polls.remove(0)
-        };
+        // Pending once the answers given run out.
+        let next = (!polls.is_empty()).then(|| polls.remove(0));
+        let (status, body) = next.unwrap_or_else(pending);
         (status, Json(body)).into_response()
     }
 

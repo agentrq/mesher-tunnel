@@ -17,7 +17,7 @@ use tokio::sync::{Notify, RwLock};
 use crate::config::{Config, ConnectorConfig, Credentials, Paths};
 use crate::connectors::Connectors;
 use crate::enroll::{Pace, enroll};
-use crate::tunnel::{Backoff, Tunnel};
+use crate::tunnel::{Backoff, Tunnel, WELCOME_TIMEOUT};
 use crate::wire::{LocalKind, MachineInfo};
 
 /// The variable that lets the tunnel run as root.
@@ -164,8 +164,54 @@ pub fn check_user(root: bool, allow: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// Parses `args` and runs the command, with its files in `paths`; what
-/// it says while it runs goes to `err`.
+/// The whole program: parses `args`, refuses `root` unless `allow` is
+/// `1`, and runs the command with its files in `paths`; returns the exit
+/// code.
+pub async fn main(
+    args: impl IntoIterator<Item = OsString>,
+    (root, allow): (bool, Option<&str>),
+    paths: Result<Paths, String>,
+    out: &mut (impl Write + Send),
+    err: &mut (impl Write + Send),
+) -> u8 {
+    let cli = match parse(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            // --help and --version are "errors" for stdout. A closed
+            // terminal leaves only the exit code to say what happened.
+            let _ = if error.use_stderr() {
+                write!(err, "{}", error.render())
+            } else {
+                write!(out, "{}", error.render())
+            };
+            return u8::try_from(error.exit_code()).unwrap_or(2);
+        }
+    };
+    let checked = if matches!(cli.command, Command::Version) {
+        Ok(())
+    } else {
+        check_user(root, allow)
+    };
+    let ran = match checked.and(paths) {
+        Ok(paths) => run(cli, &paths, err).await,
+        Err(error) => Err(error),
+    };
+    // Like the prompt, the output is best effort: the exit code says how
+    // it ended.
+    match ran {
+        Ok(outcome) => {
+            let _ = write!(out, "{}", outcome.stdout);
+            u8::try_from(outcome.code).unwrap_or(1)
+        }
+        Err(error) => {
+            let _ = writeln!(err, "mesher-tunnel: {error}");
+            1
+        }
+    }
+}
+
+/// Runs the command `cli`, with its files in `paths`; what it says while
+/// it runs goes to `err`.
 ///
 /// # Errors
 ///
@@ -192,8 +238,8 @@ pub async fn run(
         }
         Command::Reload => {
             let stamp = format!("{:?}\n", SystemTime::now());
-            std::fs::create_dir_all(&paths.dir).map_err(|error| error.to_string())?;
-            std::fs::write(paths.reload_stamp(), stamp).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&paths.dir).map_err(crate::message)?;
+            std::fs::write(paths.reload_stamp(), stamp).map_err(crate::message)?;
             Ok(Outcome::ok(
                 "A running `mesher-tunnel serve` reloads within seconds.\n",
             ))
@@ -355,6 +401,7 @@ fn status(paths: &Paths, as_json: bool) -> Result<Outcome, String> {
     );
     match &credentials {
         Some(c) => {
+            // Writing to a String can't fail.
             let _ = writeln!(
                 out,
                 "Enrolled with {} as {} ({})",
@@ -363,6 +410,7 @@ fn status(paths: &Paths, as_json: bool) -> Result<Outcome, String> {
         }
         None => out.push_str("Not enrolled: run `mesher-tunnel enroll --server <url>`\n"),
     }
+    // Writing to a String can't fail.
     let _ = writeln!(out, "Connectors: {}", config.connectors.len());
     for connector in &config.connectors {
         out.push_str("  ");
@@ -379,8 +427,32 @@ fn stamps(paths: &Paths) -> [Option<SystemTime>; 2] {
 
 /// Notifies `reloads` whenever the configuration or the reload stamp
 /// changes, or (on Unix) on SIGHUP.
-fn watch(paths: Paths, reloads: Arc<Notify>, every: Duration) {
-    let notify = Arc::clone(&reloads);
+///
+/// # Errors
+///
+/// SIGHUP can't be listened for.
+// Only SIGHUP, on Unix, can fail to be listened for.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+fn watch(paths: Paths, reloads: Arc<Notify>, every: Duration) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use futures_util::StreamExt as _;
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut hangups = signal(SignalKind::hangup()).map_err(crate::message)?;
+        let hangups = futures_util::stream::poll_fn(move |cx| hangups.poll_recv(cx));
+        let notify = Arc::clone(&reloads);
+        tokio::spawn(hangups.for_each(move |()| {
+            notify.notify_one();
+            std::future::ready(())
+        }));
+    }
+    watch_files(paths, reloads, every);
+    Ok(())
+}
+
+/// Notifies `reloads` whenever the configuration or the reload stamp
+/// changes, looking every `every`.
+fn watch_files(paths: Paths, reloads: Arc<Notify>, every: Duration) {
     tokio::spawn(async move {
         let mut last = stamps(&paths);
         loop {
@@ -388,18 +460,30 @@ fn watch(paths: Paths, reloads: Arc<Notify>, every: Duration) {
             let now = stamps(&paths);
             if now != last {
                 last = now;
-                notify.notify_one();
+                reloads.notify_one();
             }
         }
     });
-    #[cfg(unix)]
-    if let Ok(mut hangups) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-    {
-        tokio::spawn(async move {
-            while hangups.recv().await.is_some() {
-                reloads.notify_one();
-            }
-        });
+}
+
+/// The tunnel of `credentials` serving `config`, reloaded from `paths`
+/// when `reloads` is notified, and logging to stderr.
+fn tunnel(
+    paths: &Paths,
+    credentials: Credentials,
+    config: &Config,
+    reloads: Arc<Notify>,
+) -> Tunnel {
+    let config_file = paths.config();
+    Tunnel {
+        credentials,
+        info: MachineInfo::current(),
+        connectors: Arc::new(RwLock::new(Arc::new(Connectors::new(config)))),
+        reload: Box::new(move || Config::load(&config_file).map(|config| Connectors::new(&config))),
+        reloads,
+        backoff: Backoff::default(),
+        welcome_timeout: WELCOME_TIMEOUT,
+        log: Box::new(|line| eprintln!("{line}")),
     }
 }
 
@@ -409,24 +493,16 @@ async fn serve(paths: &Paths, err: &mut (impl Write + Send)) -> Result<Outcome, 
     };
     let config = Config::load(&paths.config())?;
     if config.connectors.is_empty() {
+        // Advice only: serve goes on without it.
         let _ = writeln!(
             err,
             "warning: no connectors yet: add one with `mesher-tunnel connectors add`"
         );
     }
     let reloads = Arc::new(Notify::new());
-    watch(paths.clone(), Arc::clone(&reloads), WATCH_EVERY);
-    let config_file = paths.config();
-    let tunnel = Tunnel {
-        credentials,
-        info: MachineInfo::current(),
-        connectors: Arc::new(RwLock::new(Arc::new(Connectors::new(&config)))),
-        reload: Box::new(move || Config::load(&config_file).map(|config| Connectors::new(&config))),
-        reloads,
-        backoff: Backoff::default(),
-        log: Box::new(|line| eprintln!("{line}")),
-    };
-    let stopped = tunnel.run().await;
+    watch(paths.clone(), Arc::clone(&reloads), WATCH_EVERY)?;
+    let stopped = tunnel(paths, credentials, &config, reloads).run().await;
+    // The exit code says it too.
     let _ = writeln!(err, "mesher-tunnel: {stopped}");
     Ok(Outcome {
         stdout: String::new(),
