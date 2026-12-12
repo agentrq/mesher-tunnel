@@ -23,13 +23,13 @@ Each connector is one of three kinds:
 Linux and macOS:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/agentrq/mesher-tunnel/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/agentrq/mesher-tunnel/main/setup/install.sh | sh
 ```
 
 Windows, from a regular (not elevated) PowerShell window:
 
 ```powershell
-irm https://raw.githubusercontent.com/agentrq/mesher-tunnel/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/agentrq/mesher-tunnel/main/setup/install.ps1 | iex
 ```
 
 Both download the release for your machine from

@@ -1,7 +1,8 @@
 name: Release
 
 # Push a tag v<version> matching Cargo.toml's version to build every target,
-# package it as install.sh and install.ps1 expect, and publish the release.
+# package it as setup/install.sh and setup/install.ps1 expect, and publish the
+# release.
 on:
   push:
     tags: ['v*']

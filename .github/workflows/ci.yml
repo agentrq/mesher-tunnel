@@ -42,15 +42,15 @@ jobs:
       - uses: actions/checkout@v4
       # dash, because piped into `sh` that is what most Linux systems run.
       - name: POSIX sh syntax
-        run: dash -n install.sh
+        run: dash -n setup/install.sh
       # macOS bash 3.2 under `set -u` dies on a UTF-8 byte after a variable
       # name, and Windows PowerShell 5.1 misreads a BOM-less UTF-8 script.
       - name: ASCII only
         run: |
-          if LC_ALL=C grep -nP '[^\x00-\x7F]' install.sh install.ps1; then exit 1; fi
+          if LC_ALL=C grep -nP '[^\x00-\x7F]' setup/install.sh setup/install.ps1; then exit 1; fi
       - name: PowerShell syntax
         shell: pwsh
         run: |
           $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/setup/install.ps1", [ref]$null, [ref]$errors) | Out-Null
           if ($errors) { $errors; exit 1 }
