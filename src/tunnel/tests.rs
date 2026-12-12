@@ -370,12 +370,17 @@ async fn calls_run_concurrently_and_are_cancelled_or_timed_out() {
     say(&mut server, call("slow", "sleep", &["30"], 60_000)).await;
     say(&mut server, call("late", "sleep", &["30"], 50)).await;
     say(&mut server, call("fast", "echo", &["hi"], 60_000)).await;
-    let fast = hear(&mut server).await;
+    // Either may come first: a slow machine can take 50 ms to start echo.
+    let (first, second) = (hear(&mut server).await, hear(&mut server).await);
+    let (fast, late) = if first["id"] == "fast" {
+        (first, second)
+    } else {
+        (second, first)
+    };
     assert_eq!(
         (&fast["id"], &fast["result"]["structuredContent"]["stdout"]),
         (&json!("fast"), &json!("hi\n"))
     );
-    let late = hear(&mut server).await;
     assert_eq!(late["id"], "late");
     assert_eq!(late["error"]["message"], "the call took longer than 50 ms");
     say(&mut server, json!({"type": "cancel", "id": "slow"})).await;
