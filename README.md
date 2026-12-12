@@ -111,6 +111,41 @@ These commands help along the way:
 | `mesher-tunnel logout` | Forgets the token. Also remove the machine in mesher, which revokes the token on the server. |
 | `mesher-tunnel version` | Prints the version. |
 
+### Example: your local mesher, used from a remote one
+
+A `mesher serve` on your laptop can be one connector of a remote mesher. Its
+connectors, profiles and sign-ins stay on the laptop. The remote mesher's
+agents reach all of them through one tool, and the calls run on the laptop.
+
+mesher serves MCP over HTTP, and `--mcp` connectors speak stdio, so a bridge
+goes between them. The example below uses
+[`mcp-remote`](https://www.npmjs.com/package/mcp-remote), which needs
+Node.js:
+
+```sh
+mesher serve      # on the laptop: MCP at http://127.0.0.1:8080/mcp, no auth on loopback
+mesher-tunnel enroll --server https://mesher.example.com --name laptop
+mesher-tunnel connectors add mesher --mcp --title "Laptop mesher" -- npx -y mcp-remote http://127.0.0.1:8080/mcp
+mesher-tunnel serve
+```
+
+The remote mesher shows `laptop-mesher` with one tool, `callTool`: the local
+mesher's own entry point. Its `command` is a command for the local mesher,
+and its `body` is the body for that command:
+
+```callTool
+laptop-mesher.tools callTool -b '{"command": "connectors"}'
+laptop-mesher.tools callTool -b '{"command": "hash.tools hash", "body": {"input": "hello", "algorithm": "sha256"}}'
+```
+
+Every profile you approved the machine for can then use everything the
+local mesher can, with the laptop's sign-ins. Pick those profiles with
+that in mind.
+
+While the local mesher is down, the machine stays online and a call comes
+back at once as a tool error (`mcp-remote: fetch failed`). Once
+`mesher serve` is back, calls work again without restarting the tunnel.
+
 ### Files
 
 `mesher-tunnel` keeps two files: `config.toml`, which lists the connectors
