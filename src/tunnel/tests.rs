@@ -128,6 +128,7 @@ fn tunnel_of(
         },
         welcome_timeout: Duration::from_millis(500),
         relist_after: Duration::from_millis(30),
+        proxies: Matcher::builder().build(),
         log: Box::new(move |line| log.lock().unwrap().push(line.to_owned())),
     };
     (Arc::new(tunnel), logged)
@@ -315,6 +316,67 @@ async fn a_reload_advertises_the_new_connectors() {
 
 async fn mock_again() -> Mock {
     mock().await
+}
+
+#[tokio::test]
+async fn the_tunnel_goes_through_the_proxy_the_environment_names() {
+    use crate::proxy::tests::{Answer, proxy};
+    let mut mock = mock().await;
+    let (heads, address) = proxy(Answer::Tunnel).await;
+    let (tunnel, _) = tunnel_of(&mock.url, &Config::default(), Config::default());
+    let mut tunnel = Arc::into_inner(tunnel).unwrap();
+    tunnel.proxies = Matcher::builder()
+        .http(format!("http://ada:secret@{address}"))
+        .build();
+    let tunnel = Arc::new(tunnel);
+    let running = tokio::spawn({
+        let tunnel = Arc::clone(&tunnel);
+        async move { tunnel.run().await }
+    });
+    let (mut server, hello) = welcome(&mut mock).await;
+    assert_eq!(hello["type"], "hello");
+    close(&mut server, CLOSE_UNAUTHORIZED).await;
+    assert_eq!(running.await.unwrap(), Stopped::Revoked);
+    let target = mock.url.trim_start_matches("http://");
+    let head = heads.lock().unwrap()[0].clone();
+    assert!(
+        head.starts_with(&format!("CONNECT {target} HTTP/1.1\r\n")),
+        "{head}"
+    );
+    assert!(
+        head.contains("Proxy-Authorization: Basic YWRhOnNlY3JldA==\r\n"),
+        "{head}"
+    );
+
+    // A proxy that refuses, and one the tunnel can't speak to, are said
+    // and tried again.
+    for (proxies, says) in [
+        (
+            format!(
+                "http://{}",
+                proxy(Answer::Refuse("HTTP/1.1 403 Forbidden")).await.1
+            ),
+            "403 Forbidden",
+        ),
+        ("socks5://127.0.0.1:1080".to_owned(), "only http:// proxies"),
+    ] {
+        let (tunnel, logged) = tunnel_of(&mock.url, &Config::default(), Config::default());
+        let mut tunnel = Arc::into_inner(tunnel).unwrap();
+        tunnel.proxies = Matcher::builder().http(proxies).build();
+        let running = tokio::spawn(async move { tunnel.run().await });
+        loop {
+            let found = logged
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains(says));
+            if found {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        running.abort();
+    }
 }
 
 #[tokio::test]

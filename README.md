@@ -190,6 +190,24 @@ kind = "mcp"
 url = "http://127.0.0.1:8080/mcp"
 ```
 
+### Behind a proxy
+
+`mesher-tunnel` reads the usual proxy variables: `HTTPS_PROXY` for an
+`https://` server, `HTTP_PROXY` for an `http://` one, `ALL_PROXY` for
+either, and `NO_PROXY` for the hosts reached directly. Lowercase names
+work too. `enroll`, `serve` and `--url` connectors all follow them.
+
+```sh
+HTTPS_PROXY=http://proxy.corp:3128 mesher-tunnel serve
+```
+
+`serve` opens its WebSocket through the proxy with `CONNECT`, so TLS stays
+end to end with the server and the proxy sees only the server's name. Only
+`http://` proxies are supported. A proxy that asks for credentials takes
+them from its URL (`http://user:password@proxy.corp:3128`). A `--url`
+connector on loopback (`127.0.0.1`, `::1`, `localhost`) is always reached
+directly.
+
 ## Running it as a service
 
 `serve` exits with code 3 when the machine was removed or its token
@@ -228,7 +246,8 @@ journalctl --user -u mesher-tunnel -f
 
 Connectors started by a service see the service's environment, not your
 shell's. Set `PATH`, for `npx` say, with `Environment=PATH=...` or with
-`--env` on the connector.
+`--env` on the connector. A proxy goes there too:
+`Environment=HTTPS_PROXY=http://proxy.corp:3128`.
 
 ### macOS: a launchd agent
 
@@ -307,7 +326,8 @@ To stop it, run `Unregister-ScheduledTask mesher-tunnel`.
   owner-only. It does not expire: removing the machine in mesher revokes it,
   and `serve` then stops with exit code 3.
 - **Outgoing only.** `serve` makes one outgoing TLS WebSocket to the server
-  you enrolled with and opens no port. Plain `http://` servers are accepted,
+  you enrolled with, through the proxy the environment names if any, and
+  opens no port. Plain `http://` servers are accepted,
   for local development only.
 - **Verified installs.** The installers check every download against the
   release's SHA-256 checksums, and there is no option to skip the check.

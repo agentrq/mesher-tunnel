@@ -491,6 +491,7 @@ fn tunnel(
         backoff: Backoff::default(),
         welcome_timeout: WELCOME_TIMEOUT,
         relist_after: RELIST_AFTER,
+        proxies: hyper_util::client::proxy::matcher::Matcher::from_env(),
         log: Box::new(|line| eprintln!("{line}")),
     }
 }

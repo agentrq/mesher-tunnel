@@ -14,6 +14,7 @@ pub mod enroll;
 pub mod mcp;
 pub mod mcp_http;
 pub mod names;
+pub mod proxy;
 pub mod tunnel;
 pub mod wire;
 
