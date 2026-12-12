@@ -1,6 +1,6 @@
 [package]
 name = "mesher-tunnel"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -13,6 +13,9 @@ publish = false
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 gethostname = "1"
+# Already built for reqwest: its proxy matcher, so `serve` reads the proxy
+# variables as `enroll` does.
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy"] }
 dirs = "7"
 rand = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "form", "json"] }

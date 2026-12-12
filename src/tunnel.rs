@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use hyper_util::client::proxy::matcher::Matcher;
 use tokio::sync::{Notify, RwLock, mpsc};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -157,6 +158,8 @@ pub struct Tunnel {
     pub welcome_timeout: Duration,
     /// How long it waits to list tools again: [`RELIST_AFTER`].
     pub relist_after: Duration,
+    /// The proxies the environment names: `Matcher::from_env()`.
+    pub proxies: Matcher,
     /// Where it says what happens.
     pub log: Box<dyn Fn(&str) + Send + Sync>,
 }
@@ -232,8 +235,19 @@ impl Tunnel {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME))
             .max_frame_size(Some(MAX_FRAME));
-        let connected =
-            tokio_tungstenite::connect_async_with_config(request, Some(config), false).await;
+        let connected = match crate::proxy::for_tunnel(&self.proxies, url).map_err(again)? {
+            None => {
+                tokio_tungstenite::connect_async_with_config(request, Some(config), false).await
+            }
+            Some(proxy) => {
+                let host = url.host_str().unwrap_or_default();
+                let port = url.port_or_known_default().unwrap_or(443);
+                let stream = crate::proxy::connect(&proxy, host, port).await;
+                let stream = stream.map_err(again)?;
+                tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None)
+                    .await
+            }
+        };
         let mut socket = match connected {
             Ok((socket, _)) => socket,
             Err(WsError::Http(response)) if response.status() == StatusCode::UNAUTHORIZED => {
