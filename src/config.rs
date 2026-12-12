@@ -76,8 +76,13 @@ pub struct ConnectorConfig {
     pub name: String,
     /// What runs it.
     pub kind: LocalKind,
-    /// The MCP server's command, or the program.
+    /// The MCP server's command, or the program; empty for an MCP server
+    /// reached at a URL.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
+    /// The URL of an MCP server spoken to over HTTP, in place of a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// Its arguments; a `cli` call's own come after these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
@@ -96,18 +101,54 @@ pub struct ConnectorConfig {
 }
 
 impl ConnectorConfig {
-    /// Checks its name and command.
+    /// Checks its name, and its command or URL.
     ///
     /// # Errors
     ///
     /// What is wrong with it.
     pub fn check(&self) -> Result<(), String> {
         check_local(&self.name)?;
-        if self.command.trim().is_empty() {
-            return Err(format!("connector {}: no command", self.name));
+        let name = &self.name;
+        let Some(url) = &self.url else {
+            if self.command.trim().is_empty() {
+                return Err(format!("connector {name}: no command"));
+            }
+            return Ok(());
+        };
+        if self.kind != LocalKind::Mcp {
+            return Err(format!("connector {name}: only an MCP server has a URL"));
         }
+        let runs = !self.command.is_empty() || !self.args.is_empty();
+        if runs || !self.env.is_empty() || self.cwd.is_some() {
+            return Err(format!(
+                "connector {name}: a URL is reached, not run: no command, env or cwd"
+            ));
+        }
+        mcp_url(url).map_err(|error| format!("connector {name}: {error}"))?;
         Ok(())
     }
+
+    /// The URL of its MCP server, if it is reached over HTTP.
+    ///
+    /// # Errors
+    ///
+    /// The URL is not an http or https one.
+    pub fn mcp_url(&self) -> Result<Option<url::Url>, String> {
+        self.url.as_deref().map(mcp_url).transpose()
+    }
+}
+
+/// `url` as the URL of an MCP server: http or https.
+///
+/// # Errors
+///
+/// It is not one.
+pub fn mcp_url(url: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(url).map_err(|error| format!("{url} is not a URL: {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("{url} is not an http or https URL"));
+    }
+    Ok(parsed)
 }
 
 /// `config.toml`.
@@ -286,6 +327,7 @@ pub(crate) mod tests {
             name: name.into(),
             kind,
             command: command.into(),
+            url: None,
             args: Vec::new(),
             title: None,
             description: None,
@@ -335,9 +377,36 @@ pub(crate) mod tests {
         assert!(bad.unwrap_err().contains("lowercase"));
         let empty = config.add(connector("empty", LocalKind::Cli, " "));
         assert!(empty.unwrap_err().contains("no command"));
+        let mut local = connector("local", LocalKind::Mcp, "");
+        local.url = Some("http://127.0.0.1:8080/mcp".into());
+        config.add(local.clone()).unwrap();
+        let reached = local.mcp_url().unwrap().unwrap();
+        assert_eq!(reached.as_str(), "http://127.0.0.1:8080/mcp");
+        assert_eq!(files.mcp_url(), Ok(None));
+        let refused = |change: fn(&mut ConnectorConfig), says: &str| {
+            let mut wrong = local.clone();
+            wrong.name = "wrong".into();
+            change(&mut wrong);
+            let error = wrong.check().unwrap_err();
+            assert!(error.contains(says), "{error}");
+        };
+        refused(|c| c.kind = LocalKind::Cli, "only an MCP server");
+        refused(|c| c.command = "npx".into(), "not run");
+        refused(|c| c.args = vec!["-y".into()], "not run");
+        refused(|c| _ = c.env.insert("A".into(), "1".into()), "not run");
+        refused(|c| c.cwd = Some("/tmp".into()), "not run");
+        refused(
+            |c| c.url = Some("ftp://x/mcp".into()),
+            "not an http or https URL",
+        );
+        refused(|c| c.url = Some("nope".into()), "not a URL");
         config.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("[[connector]]"), "{text}");
+        assert!(
+            text.contains("url = \"http://127.0.0.1:8080/mcp\""),
+            "{text}"
+        );
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded, config);
         assert_eq!(loaded.get("files"), Some(&files));

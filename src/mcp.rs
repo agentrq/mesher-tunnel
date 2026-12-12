@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A client of a local MCP server over stdio: newline-delimited JSON-RPC
-//! 2.0 on its stdin and stdout.
+//! 2.0 on its stdin and stdout. [`Rpc`] is what every transport offers,
+//! and [`list_tools`] and [`call_tool`] work over any of them.
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -64,6 +65,90 @@ fn unwritable(error: impl std::fmt::Display) -> String {
     format!("the MCP server can't be written to: {error}")
 }
 
+/// A JSON-RPC session with an MCP server, over whatever carries it.
+pub trait Rpc {
+    /// Sends the request `method` and waits for its answer.
+    fn request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, String>> + Send;
+}
+
+/// Every tool the server lists, page after page.
+///
+/// # Errors
+///
+/// The server refused, answered something that is not a tool list, or is
+/// gone.
+pub async fn list_tools(rpc: &impl Rpc) -> Result<Vec<Value>, String> {
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
+        let page = rpc.request("tools/list", params).await?;
+        let Some(listed) = page.get("tools").and_then(Value::as_array) else {
+            return Err("the MCP server's tool list has no tools".into());
+        };
+        tools.extend(listed.iter().filter(|tool| tool.is_object()).cloned());
+        cursor = page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|next| !next.is_empty())
+            .map(str::to_owned);
+        if cursor.is_none() {
+            return Ok(tools);
+        }
+    }
+    Ok(tools)
+}
+
+/// Calls the tool `name` with `arguments`, and returns its `CallToolResult`.
+///
+/// # Errors
+///
+/// The server refused, or is gone.
+pub async fn call_tool(rpc: &impl Rpc, name: &str, arguments: Value) -> Result<Value, String> {
+    let arguments = if arguments.is_null() {
+        json!({})
+    } else {
+        arguments
+    };
+    rpc.request("tools/call", json!({"name": name, "arguments": arguments}))
+        .await
+}
+
+/// What `initialize` sends.
+pub(crate) fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "mesher-tunnel", "version": crate::VERSION},
+    })
+}
+
+/// The answer to a request the server sent: `ping` is answered, anything
+/// else refused.
+pub(crate) fn answer_server(id: &Value, method: &str) -> Value {
+    if method == "ping" {
+        json!({"jsonrpc": "2.0", "id": id, "result": {}})
+    } else {
+        let error = json!({"code": -32601, "message": "not supported by mesher-tunnel"});
+        json!({"jsonrpc": "2.0", "id": id, "error": error})
+    }
+}
+
+/// What a JSON-RPC answer comes to: its result, or its error.
+pub(crate) fn outcome(mut message: Value) -> Result<Value, String> {
+    // Taken, not cloned: a result may be large.
+    let error = message.get("error").map(rpc_error);
+    match (message.get_mut("result").map(Value::take), error) {
+        (_, Some(error)) => Err(error),
+        (Some(result), None) => Ok(result),
+        (None, None) => Err("the MCP server answered nothing".into()),
+    }
+}
+
 /// What a JSON-RPC error says.
 fn rpc_error(error: &Value) -> String {
     let message = error
@@ -97,35 +182,22 @@ async fn read_loop(
             Ok(n) if n > MAX_LINE => break,
             Ok(_) => {}
         }
-        let Ok(mut message) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         let id = message.get("id").cloned();
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             // A request from the server, or a notification.
             if let Some(id) = id {
-                let answer = if method == "ping" {
-                    json!({"jsonrpc": "2.0", "id": id, "result": {}})
-                } else {
-                    let error =
-                        json!({"code": -32601, "message": "not supported by mesher-tunnel"});
-                    json!({"jsonrpc": "2.0", "id": id, "error": error})
-                };
                 // A server gone meanwhile ends this loop at the next read.
-                let _ = send(&writer, &answer).await;
+                let _ = send(&writer, &answer_server(&id, method)).await;
             }
             continue;
         }
         let Some(id) = id.as_ref().and_then(Value::as_u64) else {
             continue;
         };
-        // Taken, not cloned: a result may be large.
-        let error = message.get("error").map(rpc_error);
-        let answer = match (message.get_mut("result").map(Value::take), error) {
-            (_, Some(error)) => Err(error),
-            (Some(result), None) => Ok(result),
-            (None, None) => Err("the MCP server answered nothing".into()),
-        };
+        let answer = outcome(message);
         let sender = waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -211,7 +283,7 @@ impl McpClient {
     /// # Errors
     ///
     /// The server answered an error, or is gone.
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+    pub async fn send_request(&self, method: &str, params: Value) -> Result<Value, String> {
         if self.is_closed() {
             return Err("the MCP server exited".into());
         }
@@ -253,58 +325,34 @@ impl McpClient {
     ///
     /// The server refused, or is gone.
     pub async fn initialize(&self) -> Result<Value, String> {
-        let params = json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "mesher-tunnel", "version": crate::VERSION},
-        });
-        let server = self.request("initialize", params).await?;
+        let server = self.send_request("initialize", initialize_params()).await?;
         self.notify("notifications/initialized", json!({})).await?;
         Ok(server)
     }
 
-    /// Every tool the server lists, page after page.
+    /// Every tool the server lists, page after page: [`list_tools`].
     ///
     /// # Errors
     ///
     /// The server refused, answered something that is not a tool list, or
     /// is gone.
     pub async fn list_tools(&self) -> Result<Vec<Value>, String> {
-        let mut tools = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_PAGES {
-            let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
-            let page = self.request("tools/list", params).await?;
-            let Some(listed) = page.get("tools").and_then(Value::as_array) else {
-                return Err("the MCP server's tool list has no tools".into());
-            };
-            tools.extend(listed.iter().filter(|tool| tool.is_object()).cloned());
-            cursor = page
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .filter(|next| !next.is_empty())
-                .map(str::to_owned);
-            if cursor.is_none() {
-                return Ok(tools);
-            }
-        }
-        Ok(tools)
+        list_tools(self).await
     }
 
-    /// Calls the tool `name` with `arguments`, and returns its
-    /// `CallToolResult`.
+    /// Calls the tool `name` with `arguments`: [`call_tool`].
     ///
     /// # Errors
     ///
     /// The server refused, or is gone.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
-        let arguments = if arguments.is_null() {
-            json!({})
-        } else {
-            arguments
-        };
-        self.request("tools/call", json!({"name": name, "arguments": arguments}))
-            .await
+        call_tool(self, name, arguments).await
+    }
+}
+
+impl Rpc for McpClient {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.send_request(method, params).await
     }
 }
 
@@ -490,7 +538,7 @@ mod tests {
 
         let call = tokio::spawn({
             let client = Arc::clone(&client);
-            async move { client.request("x", json!({})).await }
+            async move { client.send_request("x", json!({})).await }
         });
         let request = server.next().await;
         server
@@ -532,7 +580,7 @@ mod tests {
         assert_eq!(call.await.unwrap().unwrap_err(), "the MCP server exited");
         tokio::task::yield_now().await;
         assert!(client.is_closed());
-        let after = client.request("x", json!({})).await;
+        let after = client.send_request("x", json!({})).await;
         assert_eq!(after.unwrap_err(), "the MCP server exited");
     }
 
@@ -542,7 +590,7 @@ mod tests {
         let (server_in, client_out) = duplex(64);
         drop(server_in);
         let client = McpClient::new(client_in, client_out);
-        let failed = client.request("x", json!({})).await.unwrap_err();
+        let failed = client.send_request("x", json!({})).await.unwrap_err();
         assert!(failed.contains("can't be written"), "{failed}");
         assert!(client.notify("x", json!({})).await.is_err());
     }

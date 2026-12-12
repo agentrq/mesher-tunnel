@@ -28,7 +28,7 @@ pub const CLOSE_INVALID: u16 = 4004;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LocalKind {
-    /// A local MCP server, spoken to over stdio.
+    /// An MCP server: a local one over stdio, or one at a URL over HTTP.
     Mcp,
     /// A local program, with the one tool `run`.
     Cli,

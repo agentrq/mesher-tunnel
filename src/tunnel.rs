@@ -13,6 +13,7 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::{Notify, RwLock, mpsc};
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -32,6 +33,10 @@ pub const TUNNEL_PATH: &str = "/api/v1/tunnel";
 
 /// How long the server may take to answer `hello`.
 pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the tunnel waits to list again the tools of connectors that
+/// could not list them: a local server not up yet, say.
+pub const RELIST_AFTER: Duration = Duration::from_secs(30);
 
 /// How many results may wait to be sent: a call that finds the queue full
 /// waits for room.
@@ -150,6 +155,8 @@ pub struct Tunnel {
     pub backoff: Backoff,
     /// How long the server may take to answer `hello`: [`WELCOME_TIMEOUT`].
     pub welcome_timeout: Duration,
+    /// How long it waits to list tools again: [`RELIST_AFTER`].
+    pub relist_after: Duration,
     /// Where it says what happens.
     pub log: Box<dyn Fn(&str) + Send + Sync>,
 }
@@ -264,8 +271,10 @@ impl Tunnel {
     {
         let (results, mut outgoing) = mpsc::channel::<TunnelFrame>(QUEUE);
         let running = Running::default();
+        let mut relist = self.relist_due().await;
         let ended = loop {
-            if let Err(ended) = self.step(socket, &mut outgoing, &results, &running).await {
+            let stepped = (self.step(socket, &mut outgoing, &results, &running, &mut relist)).await;
+            if let Err(ended) = stepped {
                 break ended;
             }
         };
@@ -280,8 +289,15 @@ impl Tunnel {
         ended
     }
 
-    /// Takes the next frame from the server, sends the next result, or
-    /// reloads, whichever comes first.
+    /// When to list tools again: some time from now if a connector could
+    /// not list them, else never.
+    async fn relist_due(&self) -> Option<Instant> {
+        let unlisted = self.connectors.read().await.unlisted();
+        (unlisted > 0).then(|| Instant::now() + self.relist_after)
+    }
+
+    /// Takes the next frame from the server, sends the next result,
+    /// reloads, or lists tools again, whichever comes first.
     ///
     /// Every branch is cancel-safe, as `select!` drops the ones that lose:
     /// a stream's `next` and a channel's `recv` lose nothing, and a
@@ -292,12 +308,14 @@ impl Tunnel {
         outgoing: &mut mpsc::Receiver<TunnelFrame>,
         results: &mpsc::Sender<TunnelFrame>,
         running: &Running,
+        relist: &mut Option<Instant>,
     ) -> Result<(), Ended>
     where
         S: futures_util::Stream<Item = Result<Message, WsError>>
             + futures_util::Sink<Message, Error = WsError>
             + Unpin,
     {
+        let due = relist.unwrap_or_else(Instant::now);
         tokio::select! {
             message = next(socket) => match message.map_err(again)? {
                 // A frame of a newer server is ignored.
@@ -310,13 +328,39 @@ impl Tunnel {
             },
             // The tunnel holds a sender, so this always yields a frame.
             Some(frame) = outgoing.recv() => send(socket, &frame).await,
-            () = self.reloads.notified() => self.reload(socket).await,
+            () = self.reloads.notified() => self.reload(socket, relist).await,
+            () = tokio::time::sleep_until(due), if relist.is_some() => {
+                self.relist(socket, relist).await
+            }
         }
+    }
+
+    /// Lists every connector's tools again, and advertises them when more
+    /// connectors listed theirs than before.
+    async fn relist<S>(&self, socket: &mut S, relist: &mut Option<Instant>) -> Result<(), Ended>
+    where
+        S: futures_util::Sink<Message, Error = WsError> + Unpin,
+    {
+        let connectors = Arc::clone(&*self.connectors.read().await);
+        let before = connectors.unlisted();
+        let advertised = connectors.advertise().await;
+        *relist = self.relist_due().await;
+        if connectors.unlisted() >= before {
+            return Ok(());
+        }
+        (self.log)(&format!(
+            "listed tools again: advertising {} connectors",
+            advertised.len()
+        ));
+        let frame = TunnelFrame::Advertise {
+            connectors: advertised,
+        };
+        send(socket, &frame).await
     }
 
     /// Builds the connectors anew and advertises them; a configuration
     /// that does not load keeps the old ones.
-    async fn reload<S>(&self, socket: &mut S) -> Result<(), Ended>
+    async fn reload<S>(&self, socket: &mut S, relist: &mut Option<Instant>) -> Result<(), Ended>
     where
         S: futures_util::Sink<Message, Error = WsError> + Unpin,
     {
@@ -324,6 +368,7 @@ impl Tunnel {
             Ok(connectors) => {
                 *self.connectors.write().await = Arc::new(connectors);
                 let connectors = self.advertised().await;
+                *relist = self.relist_due().await;
                 (self.log)(&format!("advertising {} connectors", connectors.len()));
                 send(socket, &TunnelFrame::Advertise { connectors }).await
             }

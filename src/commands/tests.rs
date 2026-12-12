@@ -71,6 +71,17 @@ async fn connectors_are_added_listed_and_removed() {
     )
     .await;
     assert!(added.contains("laptop-ffmpeg"), "{added}");
+    let url = "http://127.0.0.1:8080/mcp";
+    let added = ok(&paths, &["connectors", "add", "mesher", "--url", url]).await;
+    assert!(added.contains("laptop-mesher"), "{added}");
+    let run = fails(
+        &paths,
+        &["connectors", "add", "x", "--url", url, "--", "npx"],
+    )
+    .await;
+    assert!(run.contains("not run"), "{run}");
+    let ftp = fails(&paths, &["connectors", "add", "x", "--url", "ftp://x"]).await;
+    assert!(ftp.contains("not an http or https URL"), "{ftp}");
     let config = Config::load(&paths.config()).unwrap();
     let files = config.get("files").unwrap();
     assert_eq!(files.kind, LocalKind::Mcp);
@@ -81,7 +92,7 @@ async fn connectors_are_added_listed_and_removed() {
     let listed = ok(&paths, &["connectors", "list"]).await;
     assert_eq!(
         listed,
-        "files\tmcp\tnpx -y server-filesystem ~/Documents\nffmpeg\tcli\tffmpeg\n"
+        "files\tmcp\tnpx -y server-filesystem ~/Documents\nffmpeg\tcli\tffmpeg\nmesher\tmcp\thttp://127.0.0.1:8080/mcp\n"
     );
     let listed: Value =
         serde_json::from_str(&ok(&paths, &["connectors", "list", "--json"]).await).unwrap();
@@ -90,6 +101,7 @@ async fn connectors_are_added_listed_and_removed() {
         serde_json::json!(["LOG"]),
         "values stay private"
     );
+    assert_eq!(listed["connectors"][2]["url"], url);
     let taken = fails(&paths, &["connectors", "add", "files", "--cli", "--", "x"]).await;
     assert!(taken.contains("exists"));
     let bad_env = fails(
@@ -120,6 +132,8 @@ fn the_command_line_needs_a_kind_and_a_command() {
     assert!(parse_args(&["connectors", "add", "x", "--", "y"]).is_err());
     assert!(parse_args(&["connectors", "add", "x", "--mcp", "--cli", "--", "y"]).is_err());
     assert!(parse_args(&["connectors", "add", "x", "--mcp"]).is_err());
+    assert!(parse_args(&["connectors", "add", "x", "--url", "http://h/mcp"]).is_ok());
+    assert!(parse_args(&["connectors", "add", "x", "--cli", "--url", "http://h/mcp"]).is_err());
     assert!(parse_args(&["enroll"]).is_err());
     assert!(parse_args(&["version"]).is_ok());
 }
@@ -387,6 +401,7 @@ async fn the_served_tunnel_reloads_from_the_files_and_logs() {
         Arc::new(Notify::new()),
     );
     assert_eq!(served.welcome_timeout, WELCOME_TIMEOUT);
+    assert_eq!(served.relist_after, RELIST_AFTER);
     ok(&paths, &["connectors", "add", "git", "--cli", "--", "git"]).await;
     assert_eq!((served.reload)().unwrap().len(), 1);
     (served.log)("logged to stderr");

@@ -8,10 +8,13 @@ open to the server, so nothing listens on your machine. mesher shows each
 connector as `<machine>-<name>`, `laptop-files` for example, to the profiles
 you shared the machine with, and the calls their agents make run here, as you.
 
-Each connector is one of two kinds:
+Each connector is one of three kinds:
 
 - **`--mcp`**: a local MCP server spoken to over stdio. Its tools are offered
   as they are.
+- **`--url`**: an MCP server already running, spoken to over HTTP
+  (Streamable HTTP) at its URL, such as a local mesher's `/mcp`. Its tools
+  are offered as they are, and nothing is run.
 - **`--cli`**: a program, offered as one tool, `run`. A call gives its
   arguments and, optionally, its stdin; there is no shell.
 
@@ -65,18 +68,25 @@ at most 16 characters.
 **2. Add connectors.**
 
 The first example below serves a folder through the reference filesystem MCP
-server. The second offers ffmpeg as a program:
+server. The second offers ffmpeg as a program. The third reaches an MCP
+server that is already running on this machine:
 
 ```sh
 mesher-tunnel connectors add files --mcp -- npx -y @modelcontextprotocol/server-filesystem ~/Documents
 mesher-tunnel connectors add ffmpeg --cli --title FFmpeg --description "Convert audio and video" -- ffmpeg -hide_banner
+mesher-tunnel connectors add mesher --url http://127.0.0.1:8080/mcp
 ```
 
-Everything after `--` is the command and its first arguments. For `--cli`,
+For `--mcp` and `--cli`, everything after `--` is the command and its first
+arguments. For `--cli`,
 the arguments a call gives come after those. The other options are:
 
 - `--env KEY=VALUE` sets a variable for the connector. You can repeat it.
 - `--cwd <dir>` sets the directory it runs in.
+
+`--url` takes neither, nor a command: it takes an `http` or `https` URL. A
+server that is not up yet is asked again every 30 seconds while `serve`
+runs, and its tools are advertised once it answers.
 - `--title` and `--description` set what mesher shows.
 
 Names are lowercase letters, digits and dashes, up to 31 characters.
@@ -117,17 +127,17 @@ A `mesher serve` on your laptop can be one connector of a remote mesher. Its
 connectors, profiles and sign-ins stay on the laptop. The remote mesher's
 agents reach all of them through one tool, and the calls run on the laptop.
 
-mesher serves MCP over HTTP, and `--mcp` connectors speak stdio, so a bridge
-goes between them. The example below uses
-[`mcp-remote`](https://www.npmjs.com/package/mcp-remote), which needs
-Node.js:
+The tunnel reaches the local mesher at its URL, so nothing else is needed:
 
 ```sh
 mesher serve      # on the laptop: MCP at http://127.0.0.1:8080/mcp, no auth on loopback
 mesher-tunnel enroll --server https://mesher.example.com --name laptop
-mesher-tunnel connectors add mesher --mcp --title "Laptop mesher" -- npx -y mcp-remote http://127.0.0.1:8080/mcp
+mesher-tunnel connectors add mesher --url http://127.0.0.1:8080/mcp --title "Laptop mesher"
 mesher-tunnel serve
 ```
+
+The two can start in either order: if the local mesher is not up yet,
+the tunnel lists its tools once it is.
 
 The remote mesher shows `laptop-mesher` with one tool, `callTool`: the local
 mesher's own entry point. Its `command` is a command for the local mesher,
@@ -143,7 +153,7 @@ local mesher can, with the laptop's sign-ins. Pick those profiles with
 that in mind.
 
 While the local mesher is down, the machine stays online and a call comes
-back at once as a tool error (`mcp-remote: fetch failed`). Once
+back at once as a tool error saying the server can't be reached. Once
 `mesher serve` is back, calls work again without restarting the tunnel.
 
 ### Files
@@ -173,6 +183,11 @@ kind = "cli"
 command = "ffmpeg"
 args = ["-hide_banner"]
 title = "FFmpeg"
+
+[[connector]]
+name = "mesher"
+kind = "mcp"
+url = "http://127.0.0.1:8080/mcp"
 ```
 
 ## Running it as a service
