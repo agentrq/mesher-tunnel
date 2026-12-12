@@ -17,7 +17,7 @@ use tokio::sync::{Notify, RwLock};
 use crate::config::{Config, ConnectorConfig, Credentials, Paths};
 use crate::connectors::Connectors;
 use crate::enroll::{Pace, enroll};
-use crate::tunnel::{Backoff, Tunnel, WELCOME_TIMEOUT};
+use crate::tunnel::{Backoff, RELIST_AFTER, Tunnel, WELCOME_TIMEOUT};
 use crate::wire::{LocalKind, MachineInfo};
 
 /// The variable that lets the tunnel run as root.
@@ -70,7 +70,8 @@ pub enum Command {
 /// A connectors command.
 #[derive(Debug, Subcommand)]
 pub enum ConnectorsCommand {
-    /// Add a connector: a local MCP server (--mcp) or a program (--cli).
+    /// Add a connector: a local MCP server (--mcp, or --url over HTTP) or a
+    /// program (--cli).
     Add(AddArgs),
     /// List the connectors.
     List {
@@ -87,7 +88,7 @@ pub enum ConnectorsCommand {
 
 /// `connectors add`.
 #[derive(Debug, Args)]
-#[command(group = clap::ArgGroup::new("kind").required(true).args(["mcp", "cli"]))]
+#[command(group = clap::ArgGroup::new("kind").required(true).args(["mcp", "cli", "url"]))]
 pub struct AddArgs {
     /// Its name: lowercase letters, digits and dashes; mesher shows it as
     /// <machine>-<name>.
@@ -98,6 +99,10 @@ pub struct AddArgs {
     /// A program, offered as one tool, `run`, without a shell.
     #[arg(long)]
     pub cli: bool,
+    /// An MCP server spoken to over HTTP at this URL, such as a local
+    /// mesher's `/mcp` on 127.0.0.1:8080; nothing is run.
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
     /// A title for screens.
     #[arg(long)]
     pub title: Option<String>,
@@ -110,8 +115,8 @@ pub struct AddArgs {
     /// The directory it runs in.
     #[arg(long)]
     pub cwd: Option<PathBuf>,
-    /// The command and its arguments, after `--`.
-    #[arg(last = true, required = true, num_args = 1..)]
+    /// The command and its arguments, after `--`; none with --url.
+    #[arg(last = true, required_unless_present = "url", num_args = 1..)]
     pub command: Vec<String>,
 }
 
@@ -302,12 +307,13 @@ fn add_connector(paths: &Paths, add: AddArgs) -> Result<Outcome, String> {
     let program = command.next().unwrap_or_default();
     let connector = ConnectorConfig {
         name: add.name,
-        kind: if add.mcp {
-            LocalKind::Mcp
-        } else {
+        kind: if add.cli {
             LocalKind::Cli
+        } else {
+            LocalKind::Mcp
         },
         command: program,
+        url: add.url,
         args: command.collect(),
         title: add.title,
         description: add.description,
@@ -333,6 +339,7 @@ fn connector_json(connector: &ConnectorConfig) -> serde_json::Value {
         "name": connector.name,
         "kind": connector.kind.as_str(),
         "command": connector.command,
+        "url": connector.url,
         "args": connector.args,
         "title": connector.title,
         "description": connector.description,
@@ -346,7 +353,7 @@ fn connector_line(connector: &ConnectorConfig) -> String {
         "{}\t{}\t{}",
         connector.name,
         connector.kind.as_str(),
-        connector.command
+        connector.url.as_deref().unwrap_or(&connector.command)
     );
     for arg in &connector.args {
         line.push(' ');
@@ -483,6 +490,7 @@ fn tunnel(
         reloads,
         backoff: Backoff::default(),
         welcome_timeout: WELCOME_TIMEOUT,
+        relist_after: RELIST_AFTER,
         log: Box::new(|line| eprintln!("{line}")),
     }
 }

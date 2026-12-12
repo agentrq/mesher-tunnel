@@ -106,7 +106,8 @@ A **connector** is `{name, kind, title?, description?, tools}`:
 
 - `name`: `^[a-z][a-z0-9-]{0,30}$`, unique on the machine. The server shows it
   as `<machine>-<name>` (e.g. `laptop-files`).
-- `kind`: `mcp` (a local MCP server over stdio) or `cli` (a local program).
+- `kind`: `mcp` (an MCP server: a local one over stdio, or one reached
+  over HTTP at a URL) or `cli` (a local program).
 - `tools`: MCP `Tool` objects as the local server listed them (`name`,
   `title`, `description`, `inputSchema`, `outputSchema`, `annotations`). A
   `cli` connector has one tool, `run`:

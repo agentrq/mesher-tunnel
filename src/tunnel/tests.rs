@@ -127,6 +127,7 @@ fn tunnel_of(
             most: Duration::from_millis(20),
         },
         welcome_timeout: Duration::from_millis(500),
+        relist_after: Duration::from_millis(30),
         log: Box::new(move |line| log.lock().unwrap().push(line.to_owned())),
     };
     (Arc::new(tunnel), logged)
@@ -314,6 +315,38 @@ async fn a_reload_advertises_the_new_connectors() {
 
 async fn mock_again() -> Mock {
     mock().await
+}
+
+#[tokio::test]
+async fn tools_not_listed_yet_are_listed_again_and_advertised() {
+    let mut mock = mock().await;
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = free.local_addr().unwrap();
+    drop(free);
+    let mut config = Config::default();
+    let mut local = connector("mesher", LocalKind::Mcp, "");
+    local.url = Some(format!("http://{address}/mcp"));
+    config.add(local).unwrap();
+    let (tunnel, logged) = tunnel_of(&mock.url, &config, Config::default());
+    let running = tokio::spawn({
+        let tunnel = Arc::clone(&tunnel);
+        async move { tunnel.run().await }
+    });
+    let (mut server, hello) = welcome(&mut mock).await;
+    assert_eq!(hello["connectors"][0]["tools"], json!([]));
+    // Still down at the next tries: nothing new is advertised.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let mcp = Arc::new(crate::mcp_http::tests::Mock::default());
+    crate::mcp_http::tests::serve_on(listener, mcp);
+    let advertise = hear(&mut server).await;
+    assert_eq!(advertise["type"], "advertise");
+    assert_eq!(advertise["connectors"][0]["tools"][0]["name"], "echo");
+    close(&mut server, CLOSE_UNAUTHORIZED).await;
+    running.await.unwrap();
+    let logged = logged.lock().unwrap();
+    let relisted = "listed tools again: advertising 1 connectors";
+    assert_eq!(logged.iter().filter(|line| *line == relisted).count(), 1);
 }
 
 #[cfg(unix)]
